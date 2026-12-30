@@ -1,0 +1,85 @@
+#version 460 core
+#extension GL_KHR_shader_subgroup_ballot : require
+// Shader 3 (Compute Bandpass Pass 1): Conservative-Rasterization Bandpass Tag & Compaction.
+// Classifies each pixel of the 1024x1024 glyph into:
+//   - Exterior (A_eps^c): writes 0.0 and skips Slug completely
+//   - Interior (A_{1-eps}): writes 1.0 and skips Slug completely
+//   - Mesoscopic Edge Band (A_eps - A_{1-eps}): compacts (x, y) into EdgeCoordBuffer using
+//     hardware subgroupBallot + bitCount warp aggregation and updates indirect dispatch args.
+
+layout(local_size_x = 16, local_size_y = 16) in;
+
+layout(std430, binding = 1) writeonly buffer OutCovBuffer {
+    float out_cov[];
+};
+
+layout(std430, binding = 2) buffer IndirectAndCount {
+    uint dispatch_x;
+    uint dispatch_y;
+    uint dispatch_z;
+    uint edge_count;
+};
+
+layout(std430, binding = 3) writeonly buffer EdgeCoordBuffer {
+    uint edge_coords[];
+};
+
+uniform int u_width;
+uniform int u_height;
+uniform vec2 u_p0; // Parabolic arch left base (x0, y0)
+uniform vec2 u_p1; // Parabolic arch Bezier control point (x_mid, y_ctrl)
+uniform vec2 u_p2; // Parabolic arch right base (x2, y0)
+uniform float u_margin_px;
+
+void main() {
+    int x = int(gl_GlobalInvocationID.x);
+    int y = int(gl_GlobalInvocationID.y);
+    bool in_img = (x < u_width) && (y < u_height);
+
+    bool is_edge = false;
+    if (in_img) {
+        vec2 pos = vec2(float(x) + 0.5, float(y) + 0.5);
+        float span = u_p2.x - u_p0.x;
+        float h_apex = 0.5 * (u_p1.y - u_p0.y); // Bezier apex height above base
+        float y_apex = u_p0.y + h_apex;
+
+        if (pos.x < u_p0.x - u_margin_px || pos.x > u_p2.x + u_margin_px ||
+            pos.y < u_p0.y - u_margin_px || pos.y > y_apex + u_margin_px) {
+            // Guaranteed exterior (outside A_eps)
+            out_cov[y * u_width + x] = 0.0;
+        } else {
+            float t = clamp((pos.x - u_p0.x) / span, 0.0, 1.0);
+            float y_top = u_p0.y + (4.0 * h_apex) * t * (1.0 - t);
+            float slope = (4.0 * h_apex / span) * (1.0 - 2.0 * t);
+            float dy_band = u_margin_px * sqrt(1.0 + slope * slope);
+
+            if (pos.x > u_p0.x + u_margin_px && pos.x < u_p2.x - u_margin_px &&
+                pos.y > u_p0.y + u_margin_px && pos.y < y_top - dy_band) {
+                // Guaranteed interior (inside A_{1-eps})
+                out_cov[y * u_width + x] = 1.0;
+            } else if (pos.y > y_top + dy_band) {
+                // Guaranteed exterior above parabola
+                out_cov[y * u_width + x] = 0.0;
+            } else {
+                // Mesoscopic edge band (superset of A_eps - A_{1-eps})
+                is_edge = true;
+            }
+        }
+    }
+
+    // Hardware warp-aggregated compaction via GL_KHR_shader_subgroup_ballot + 32-bit bitCount
+    uvec4 ballot = subgroupBallot(is_edge);
+    uint sg_count = bitCount(ballot.x) + bitCount(ballot.y)
+                  + bitCount(ballot.z) + bitCount(ballot.w);
+    uint sg_base = 0u;
+    if (subgroupElect() && sg_count > 0u) {
+        sg_base = atomicAdd(edge_count, sg_count);
+        uint needed_groups = (sg_base + sg_count + 255u) >> 8u;
+        atomicMax(dispatch_x, needed_groups);
+    }
+    sg_base = subgroupBroadcastFirst(sg_base);
+    if (is_edge) {
+        uint lane_off = subgroupBallotExclusiveBitCount(ballot);
+        edge_coords[sg_base + lane_off] = (uint(y) << 16u) | uint(x);
+    }
+}

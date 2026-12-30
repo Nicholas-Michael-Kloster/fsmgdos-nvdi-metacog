@@ -1,0 +1,8 @@
+*.so
+*.o
+c99/test_c99_kernels
+gpu/iris_xe_benchmark
+gpu/out/
+__pycache__/
+.pytest_cache/
+*.pyc

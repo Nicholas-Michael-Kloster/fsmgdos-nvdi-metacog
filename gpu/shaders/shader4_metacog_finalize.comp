@@ -1,0 +1,188 @@
+#version 460 core
+// Shader 4 (Pass 2): Final GPU-Side 64-Bit Reduction & Theorem 6 / Markov Verification.
+// Reduces all workgroup partials from Pass 1 on GPU into the single exact FinalMetacogStats
+// output struct (0-LSB bit-exact parity with C99 fsmgdos_nvdi_metacog.c).
+
+layout(local_size_x = 256) in;
+
+struct PartialStats {
+    uint a_lo;
+    uint a_hi;
+    uint a_half;
+    uint sg_size;
+    uvec2 k_id;
+    uvec2 k_band;
+    uvec2 m2_exact_num;
+    uvec2 m2_per_term;
+    uvec2 m4_scaled;
+    uvec2 pad;
+};
+
+struct FinalMetacogStats {
+    uint n;
+    uint scale;
+    uint a_lo;
+    uint a_hi;
+    uint a_half;
+    uint edge_band_count;
+    uint markov_strict_ok;
+    uint theorem6_holds;
+    uint subgroup_size;
+    uint pad0;
+    uvec2 k_id_sum_q;
+    uvec2 k_band_sum_q;
+    uvec2 m2_q;
+    uvec2 m2_per_term_q;
+    uvec2 m2_exact_num;
+    uvec2 m4_scaled_q;
+    uvec2 abs_area_err_q14;
+    uvec2 bound_rhs_q14;
+};
+
+layout(std430, binding = 2) readonly buffer PartialInBuffer {
+    PartialStats partials[];
+};
+
+layout(std430, binding = 3) writeonly buffer FinalOutBuffer {
+    FinalMetacogStats final_out;
+};
+
+uniform uint u_num_partials;
+uniform uint u_n;
+uniform uint u_scale;
+uniform uint u_tau_lo; // tau_lo_q (or eps_q14 for Theorem 6)
+
+shared uint s_a_lo[256];
+shared uint s_a_hi[256];
+shared uint s_a_half[256];
+shared uvec2 s_k_id[256];
+shared uvec2 s_k_band[256];
+shared uvec2 s_m2_num[256];
+shared uvec2 s_m2_pt[256];
+shared uvec2 s_m4[256];
+
+uvec2 add64(uvec2 a, uvec2 b) {
+    uint carry = 0u;
+    uint lo = uaddCarry(a.x, b.x, carry);
+    uint hi = a.y + b.y + carry;
+    return uvec2(lo, hi);
+}
+
+uvec2 sub64(uvec2 a, uvec2 b) {
+    uint borrow = 0u;
+    uint lo = usubBorrow(a.x, b.x, borrow);
+    uint hi = a.y - b.y - borrow;
+    return uvec2(lo, hi);
+}
+
+bool ge64(uvec2 a, uvec2 b) {
+    return (a.y > b.y) || ((a.y == b.y) && (a.x >= b.x));
+}
+
+bool lt64(uvec2 a, uvec2 b) {
+    return (a.y < b.y) || ((a.y == b.y) && (a.x < b.x));
+}
+
+uvec2 mul32_64(uint a, uint b) {
+    uint hi = 0u;
+    uint lo = 0u;
+    umulExtended(a, b, hi, lo);
+    return uvec2(lo, hi);
+}
+
+uvec2 shr64(uvec2 a, uint shift) {
+    if (shift == 0u) return a;
+    return uvec2((a.x >> shift) | (a.y << (32u - shift)), a.y >> shift);
+}
+
+void main() {
+    uint lid = gl_LocalInvocationID.x;
+
+    uint a_lo = 0u;
+    uint a_hi = 0u;
+    uint a_half = 0u;
+    uvec2 k_id = uvec2(0u, 0u);
+    uvec2 k_band = uvec2(0u, 0u);
+    uvec2 m2_num = uvec2(0u, 0u);
+    uvec2 m2_pt = uvec2(0u, 0u);
+    uvec2 m4 = uvec2(0u, 0u);
+
+    for (uint i = lid; i < u_num_partials; i += 256u) {
+        a_lo   += partials[i].a_lo;
+        a_hi   += partials[i].a_hi;
+        a_half += partials[i].a_half;
+        k_id   = add64(k_id,   partials[i].k_id);
+        k_band = add64(k_band, partials[i].k_band);
+        m2_num = add64(m2_num, partials[i].m2_exact_num);
+        m2_pt  = add64(m2_pt,  partials[i].m2_per_term);
+        m4     = add64(m4,     partials[i].m4_scaled);
+    }
+
+    s_a_lo[lid] = a_lo;
+    s_a_hi[lid] = a_hi;
+    s_a_half[lid] = a_half;
+    s_k_id[lid] = k_id;
+    s_k_band[lid] = k_band;
+    s_m2_num[lid] = m2_num;
+    s_m2_pt[lid] = m2_pt;
+    s_m4[lid] = m4;
+    barrier();
+
+    for (uint s = 128u; s > 0u; s >>= 1u) {
+        if (lid < s) {
+            s_a_lo[lid]   += s_a_lo[lid + s];
+            s_a_hi[lid]   += s_a_hi[lid + s];
+            s_a_half[lid] += s_a_half[lid + s];
+            s_k_id[lid]   = add64(s_k_id[lid],   s_k_id[lid + s]);
+            s_k_band[lid] = add64(s_k_band[lid], s_k_band[lid + s]);
+            s_m2_num[lid] = add64(s_m2_num[lid], s_m2_num[lid + s]);
+            s_m2_pt[lid]  = add64(s_m2_pt[lid],  s_m2_pt[lid + s]);
+            s_m4[lid]     = add64(s_m4[lid],     s_m4[lid + s]);
+        }
+        barrier();
+    }
+
+    if (lid == 0u) {
+        uint tot_lo = s_a_lo[0];
+        uint tot_hi = s_a_hi[0];
+        uint tot_half = s_a_half[0];
+        uint edge_px = tot_lo - tot_hi;
+        uvec2 tot_k_id = s_k_id[0];
+
+        // Exact shift for power-of-2 scale (Q14 = 1<<14, Q15 = 1<<15)
+        uint shift_bits = uint(findLSB(u_scale));
+        uvec2 m2_q = shr64(s_m2_num[0], shift_bits);
+
+        // Strict Markov check: tau_lo * a_lo < k_id_sum_q (when tau_lo > 0)
+        uvec2 markov_lhs = mul32_64(u_tau_lo, tot_lo);
+        uint markov_ok = ((u_tau_lo == 0u) || lt64(markov_lhs, tot_k_id)) ? 1u : 0u;
+
+        // Theorem 6 Aliasing Envelope check (in Q14 units)
+        uvec2 stencil_q14 = mul32_64(tot_half, 16384u);
+        uvec2 abs_err = ge64(stencil_q14, tot_k_id)
+                      ? sub64(stencil_q14, tot_k_id)
+                      : sub64(tot_k_id, stencil_q14);
+        uint non_edge = u_n - edge_px;
+        uvec2 rhs = add64(mul32_64(8192u, edge_px), mul32_64(u_tau_lo, non_edge));
+        uint thm6_ok = ge64(rhs, abs_err) ? 1u : 0u;
+
+        final_out.n = u_n;
+        final_out.scale = u_scale;
+        final_out.a_lo = tot_lo;
+        final_out.a_hi = tot_hi;
+        final_out.a_half = tot_half;
+        final_out.edge_band_count = edge_px;
+        final_out.markov_strict_ok = markov_ok;
+        final_out.theorem6_holds = thm6_ok;
+        final_out.subgroup_size = (u_num_partials > 0u) ? partials[0].sg_size : 0u;
+        final_out.pad0 = 0u;
+        final_out.k_id_sum_q = tot_k_id;
+        final_out.k_band_sum_q = s_k_band[0];
+        final_out.m2_q = m2_q;
+        final_out.m2_per_term_q = s_m2_pt[0];
+        final_out.m2_exact_num = s_m2_num[0];
+        final_out.m4_scaled_q = s_m4[0];
+        final_out.abs_area_err_q14 = abs_err;
+        final_out.bound_rhs_q14 = rhs;
+    }
+}
